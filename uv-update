@@ -1,0 +1,369 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "packaging",
+#     "requests",
+#     "rich-click",
+#     "tomli",
+#     "tomli-w",
+# ]
+# ///
+
+from enum import Enum
+from pathlib import Path
+import typing as t
+import tempfile
+import sys
+import subprocess
+
+import requests
+import rich_click as click
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
+import tomli
+import tomli_w
+
+
+class DepType(Enum):
+    DEPENDENCY = "dependency"
+    OPTIONAL_DEPENDENCY = "optional_dependency"
+    DEPENDENCY_GROUP = "dependency_group"
+
+
+class Deps:
+    dependencies: t.List[Requirement]
+    optional_dependencies: t.Dict[str, t.List[Requirement]]
+    dependency_groups: t.Dict[str, t.List[Requirement]]
+
+    def __init__(
+        self,
+        dependencies: t.List[Requirement],
+        optional_dependencies: t.Dict[str, t.List[Requirement]],
+        dependency_groups: t.Dict[str, t.List[Requirement]],
+    ) -> None:
+        self.dependencies = dependencies
+        self.optional_dependencies = optional_dependencies
+        self.dependency_groups = dependency_groups
+
+
+class Config:
+    _requires_python: t.Optional[str]
+    _deps: Deps
+    _toml: t.Dict[str, t.Any]
+
+    def __init__(self, requires_python: t.Optional[str]) -> None:
+        self._requires_python = requires_python
+
+    @classmethod
+    def from_toml(cls, path: Path) -> "Config":
+        with path.open("rb") as f:
+            data = tomli.load(f)
+
+        project = data.get("project")
+        if not project or project is None:
+            raise ValueError("Invalid pyproject.toml: missing [project] section")
+
+        config = cls(requires_python=project.get("requires-python"))
+        config._toml = data
+        config.resolve_deps(
+            dependencies=project.get("dependencies", []),
+            optional_dependencies=project.get("optional-dependencies", {}),
+            dependency_groups=data.get("dependency-groups", {}),
+        )
+        return config
+
+    def write_toml(self, path: Path) -> None:
+        with path.open("wb", encoding="utf-8") as f:
+            tomli_w.dump(self._toml, f)
+
+    def resolve_deps(
+        self,
+        dependencies: t.List[str],
+        optional_dependencies: t.Dict[str, t.List[str]],
+        dependency_groups: t.Dict[str, t.List[str]],
+    ) -> None:
+        self._deps = Deps(
+            dependencies=[Requirement(dep) for dep in dependencies],
+            optional_dependencies={
+                name: [Requirement(dep) for dep in deps]
+                for name, deps in optional_dependencies.items()
+            },
+            dependency_groups={
+                name: [Requirement(dep) for dep in deps]
+                for name, deps in dependency_groups.items()
+            },
+        )
+
+    @property
+    def py_req(self) -> t.Optional[str]:
+        return self._requires_python
+
+    @py_req.setter
+    def py_req(self, value: t.Optional[str]) -> None:
+        self._requires_python = value
+        if value is not None:
+            self._toml["project"]["requires-python"] = value
+
+    @property
+    def deps(self) -> t.List[Requirement]:
+        return self._deps.dependencies
+
+    @deps.setter
+    def deps(self, value: t.List[Requirement]) -> None:
+        self._deps.dependencies = value
+        self._toml["project"]["dependencies"] = [str(dep) for dep in value]
+
+    @property
+    def opt_deps(self) -> t.Dict[str, t.List[Requirement]]:
+        return self._deps.optional_dependencies
+
+    @opt_deps.setter
+    def opt_deps(self, value: t.Dict[str, t.List[Requirement]]) -> None:
+        self._deps.optional_dependencies = value
+        self._toml["project"]["optional-dependencies"] = {
+            name: [str(dep) for dep in deps] for name, deps in value.items()
+        }
+
+    @property
+    def dep_grps(self) -> t.Dict[str, t.List[Requirement]]:
+        return self._deps.dependency_groups
+
+    @dep_grps.setter
+    def dep_grps(self, value: t.Dict[str, t.List[Requirement]]) -> None:
+        self._deps.dependency_groups = value
+        self._toml["dependency-groups"] = {
+            name: [str(dep) for dep in deps] for name, deps in value.items()
+        }
+
+    @property
+    def all_deps(self) -> t.List[Requirement]:
+        all_deps = self.deps[:]
+        for deps in self.opt_deps.values():
+            all_deps.extend(deps)
+        for deps in self.dep_grps.values():
+            all_deps.extend(deps)
+        return all_deps
+
+
+def latest_python(
+    constraint: t.Optional[str], packages: t.List[Requirement]
+) -> Version:
+    """Get the latest Python version compatible with the current version specifier."""
+    # Get the major version from the constraint
+    major_version = get_major_version(constraint)
+
+    # Get all Python versions for that major version
+    python_versions = get_python_versions(major_version)
+
+    # Combine the supported versions from all packages
+    supported_versions: SpecifierSet = SpecifierSet()
+    for package in packages:
+        py_spec = get_supported_python_version(package.name)
+        if py_spec is not None:
+            supported_versions &= py_spec
+
+    # Find the highest supported version
+    if len(supported_versions) > 0:
+        # Return the highest version from the combined specifiers
+        for version in python_versions:
+            if supported_versions.contains(version, prereleases=False):
+                return version
+
+    # If no supported version found, return the latest available version
+    return python_versions[-1]
+
+
+def get_python_versions(major_version: t.Optional[int]) -> t.List[Version]:
+    url = "https://www.python.org/api/v2/downloads/release/?is_published=true"
+    if major_version is not None:
+        url += f"&version={major_version}"
+    response = requests.get(url)
+    data = response.json()
+    versions: t.List[Version] = []
+    for ver in data:
+        if ver["name"].startswith(f"Python {major_version}"):
+            versions.append(Version(ver["name"].split(" ")[1]))
+    sorted_versions = sorted(versions, reverse=True)
+    return sorted_versions
+
+
+def get_supported_python_version(package: str) -> t.Optional[SpecifierSet]:
+    # Query a package that tracks Python releases closely
+    url = f"https://pypi.org/pypi/{package}/json"
+    response = requests.get(url)
+    data = response.json()
+
+    if "info" not in data and "requires_python" not in data["info"]:
+        return None
+    return SpecifierSet(data["info"]["requires_python"])
+
+
+def get_major_version(constraint: t.Optional[str]) -> t.Optional[int]:
+    if constraint is None:
+        return None
+
+    const_len = len(constraint)
+    if "<" in constraint:
+        lt_idx = constraint.find("<")
+        for i in range(lt_idx + 1, const_len):
+            if constraint[i].isdigit():
+                return int(constraint[i])
+
+    if "==" in constraint:
+        eq_idx = constraint.find("==")
+        for i in range(eq_idx + 2, const_len):
+            if constraint[i].isdigit():
+                return int(constraint[i])
+
+    for i in range(const_len):
+        if constraint[i].isdigit():
+            return int(constraint[i])
+
+    raise ValueError(f"Could not determine major version from constraint: {constraint}")
+
+
+def init_project(path: Path, python_version: t.Optional[Version]) -> None:
+    cmd = [
+        "uv",
+        "init",
+        "--name",
+        "temp_project",
+        "--no-description",
+        "--no-readme",
+        "--vcs",
+        "none",
+    ]
+    if python_version is not None:
+        cmd.extend(
+            [
+                "--python",
+                f"{python_version.major}.{python_version.minor}",
+            ]
+        )
+    cmd.append(".")
+    click.echo(f"Running command: {' '.join(cmd)}")
+    subprocess.run(
+        cmd,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        cwd=path,
+        check=True,
+    )
+    click.echo("Process completed successfully.")
+
+
+def add_deps(
+    path: Path,
+    deps: t.List[Requirement],
+    group: t.Optional[str] = None,
+    optional: t.Optional[str] = None,
+) -> None:
+    cmd = ["uv", "add"]
+    if group:
+        cmd.extend(["--group", group])
+    if optional:
+        cmd.extend(["--optional", optional])
+    cmd.extend(
+        [
+            dep.name
+            if len(dep.extras) == 0
+            else f"{dep.name}[{','.join(sorted(dep.extras))}]"
+            for dep in deps
+        ]
+    )
+    click.echo(f"Running command: {' '.join(cmd)}")
+    subprocess.run(
+        cmd,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        cwd=path,
+        check=True,
+    )
+    click.echo("Process completed successfully.")
+
+
+def print_info(cfg: Config) -> None:
+    click.echo(f"Requires Python: {cfg.py_req}")
+    click.echo("Dependencies:")
+    for dep in cfg.deps:
+        click.echo(f"  - {dep}")
+
+    click.echo("Optional Dependencies:")
+    for name, deps in cfg.opt_deps.items():
+        click.echo(f"  [{name}]")
+        for dep in deps:
+            click.echo(f"    - {dep}")
+
+    click.echo("Dependency Groups:")
+    for name, deps in cfg.dep_grps.items():
+        click.echo(f"  [{name}]")
+        for dep in deps:
+            click.echo(f"    - {dep}")
+
+
+@click.command()
+@click.option(
+    "--config",
+    "-c",
+    type=click.Path(exists=True, readable=True, writable=True, path_type=Path),
+    default=Path("./pyproject.toml"),
+    help="Path to pyproject.toml",
+)
+@click.option(
+    "--update-python", "-p", is_flag=True, help="Update Python version requirement"
+)
+@click.option(
+    "--dry-run", is_flag=True, help="Perform a dry run without making changes"
+)
+def main(config: Path, update_python: bool, dry_run: bool) -> None:
+    """Update dependencies in pyproject.toml."""
+    cfg = Config.from_toml(config)
+
+    click.echo(f"Loaded configuration from {config}")
+
+    print_info(cfg)
+
+    click.echo()
+    click.echo("Updating...")
+    click.echo()
+
+    python_version: t.Optional[Version] = None
+    if update_python and cfg.py_req:
+        python_version = latest_python(cfg.py_req, cfg.all_deps)
+
+    with tempfile.TemporaryDirectory(delete=True) as temp:
+        path = Path(temp)
+        init_project(path, python_version)
+        add_deps(path, cfg.deps)
+        for name, deps in cfg.opt_deps.items():
+            add_deps(path, deps, optional=name)
+        for name, deps in cfg.dep_grps.items():
+            add_deps(path, deps, group=name)
+        updated = Config.from_toml(path / "pyproject.toml")
+
+    if updated.py_req is not None:
+        cfg.py_req = updated.py_req
+
+    cfg.deps = updated.deps.copy()
+    cfg.opt_deps = updated.opt_deps.copy()
+    cfg.dep_grps = updated.dep_grps.copy()
+
+    del updated
+
+    if dry_run:
+        click.echo("Updated:")
+        print_info(cfg)
+
+    else:
+        click.echo("Writing updates to pyproject.toml...")
+        cfg.write_toml(config)
+
+        click.echo("Update complete.")
+
+
+if __name__ == "__main__":
+    main()
+
+# vim: set ft=python:
